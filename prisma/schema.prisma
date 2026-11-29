@@ -1,0 +1,78 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Theater {
+  id     String  @id @default(cuid())
+  slug   String  @unique
+  name   String
+  /// JSON-encoded TheaterLayout (see lib/layout.ts). Seats are generated from it.
+  layout String
+  seats  Seat[]
+  events Event[]
+}
+
+model Seat {
+  id           String        @id @default(cuid())
+  theaterId    String
+  theater      Theater       @relation(fields: [theaterId], references: [id], onDelete: Cascade)
+  section      String
+  row          String
+  number       Int
+  x            Float
+  y            Float
+  z            Float
+  /// PREMIUM | STANDARD | VALUE
+  priceTier    String
+  reservations Reservation[]
+
+  @@unique([theaterId, section, row, number])
+  @@index([theaterId])
+}
+
+model Event {
+  id           String        @id @default(cuid())
+  slug         String        @unique
+  title        String
+  /// play | musical | concert
+  type         String
+  description  String
+  posterColor  String
+  theaterId    String
+  theater      Theater       @relation(fields: [theaterId], references: [id], onDelete: Cascade)
+  performances Performance[]
+}
+
+model Performance {
+  id           String        @id @default(cuid())
+  eventId      String
+  event        Event         @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  startsAt     DateTime
+  reservations Reservation[]
+
+  @@index([eventId, startsAt])
+}
+
+model Reservation {
+  id            String      @id @default(cuid())
+  performanceId String
+  performance   Performance @relation(fields: [performanceId], references: [id], onDelete: Cascade)
+  seatId        String
+  seat          Seat        @relation(fields: [seatId], references: [id], onDelete: Cascade)
+  sessionId     String
+  /// HELD | BOOKED
+  status        String
+  /// Set for HELD; null once BOOKED.
+  expiresAt     DateTime?
+  createdAt     DateTime    @default(now())
+
+  // The core invariant: one reservation row per seat per performance.
+  @@unique([performanceId, seatId])
+  @@index([performanceId, status, expiresAt])
+  @@index([sessionId])
+}
