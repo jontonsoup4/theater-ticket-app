@@ -1,12 +1,13 @@
 "use client";
 
-import { Html, OrbitControls } from "@react-three/drei";
-import { Canvas, useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
+import { Html } from "@react-three/drei";
+import { Canvas, useThree, type ThreeEvent } from "@react-three/fiber";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { stageFocus, type StageLayout, type TheaterLayout } from "@/lib/layout";
 import type { SceneTheme } from "@/theme.config";
+import { FOV, SeatCamera, useHouseFrame } from "./SeatCamera";
 import type { SeatInfo } from "./SeatSelection";
 
 export type DisplayStatus = "available" | "mine" | "taken";
@@ -16,46 +17,39 @@ type Props = {
   display: DisplayStatus[];
   layout: TheaterLayout;
   scene: SceneTheme;
-  /** Index into `seats` to view the stage from, or null for the overview camera. */
-  viewSeatIndex: number | null;
+  /** Index into `seats` of the seat being previewed (first-person camera), or null for the overview. */
+  previewIndex: number | null;
+  /** Bumped by "Look at stage". */
+  lookResetToken: number;
   onSeatClick: (index: number) => void;
 };
 
 const SEAT = { width: 0.62, height: 0.55, depth: 0.58 };
-const EYE_HEIGHT = 1.15;
-const FOV = 45;
-const OVERVIEW_DIRECTION = new THREE.Vector3(0, 0.8, 0.6).normalize();
+/** A press that travels further than this is a camera drag, not a seat click. */
+const CLICK_SLOP_PX = 5;
 
-type CameraGoal = { position: THREE.Vector3; target: THREE.Vector3 };
 type Vec3 = [number, number, number];
 
 /** Rotation that turns a seat at (x, z) to face the stage focus. */
 const facing = (x: number, z: number, focus: Vec3) => Math.atan2(focus[0] - x, focus[2] - z);
 
-export function SeatMap({ seats, display, layout, scene, viewSeatIndex, onSeatClick }: Props) {
+export function SeatMap({ seats, display, layout, scene, previewIndex, lookResetToken, onSeatClick }: Props) {
   const focus = useMemo(() => stageFocus(layout), [layout]);
-
-  // Overview: everything the camera must keep in frame, and the middle of it.
-  const overview = useMemo(() => {
-    const points = seats.map((s) => new THREE.Vector3(s.x, s.y + SEAT.height, s.z));
-    const { width, depth, z } = layout.stage;
-    for (const sx of [-1, 1]) for (const sz of [-1, 1]) points.push(new THREE.Vector3((sx * width) / 2, 0, z + (sz * depth) / 2));
-    const box = new THREE.Box3().setFromPoints(points);
-    const target = new THREE.Vector3(0, 0, (box.min.z + box.max.z) / 2);
-    const radius = box.getSize(new THREE.Vector3()).length() / 2;
-    return { target, points, radius };
-  }, [seats, layout]);
-
-  const seatGoal = useMemo<CameraGoal | null>(() => {
-    const seat = viewSeatIndex === null ? undefined : seats[viewSeatIndex];
-    if (!seat) return null;
-    return { position: new THREE.Vector3(seat.x, seat.y + EYE_HEIGHT, seat.z), target: new THREE.Vector3(...focus) };
-  }, [viewSeatIndex, seats, focus]);
+  const focusVector = useMemo(() => new THREE.Vector3(...focus), [focus]);
+  const frame = useHouseFrame(seats, layout.stage);
 
   return (
-    <Canvas camera={{ position: [0, overview.radius * 4, overview.radius * 4], fov: FOV, near: 0.1, far: 500 }} dpr={[1, 2]}>
+    <Canvas
+      camera={{ fov: FOV, near: 0.1, far: 500 }}
+      dpr={[1, 2]}
+      onCreated={({ gl }) => {
+        // Focusable, so arrow keys can look around without capturing keys elsewhere on the page.
+        gl.domElement.tabIndex = 0;
+        gl.domElement.setAttribute("aria-label", "3D seat map. In seat preview, drag or use the arrow keys to look around.");
+      }}
+    >
       <color attach="background" args={[scene.background]} />
-      <fog attach="fog" args={[scene.background, overview.radius * 3, overview.radius * 7]} />
+      <fog attach="fog" args={[scene.background, frame.radius * 3, frame.radius * 7]} />
 
       <ambientLight intensity={0.7} color={scene.light} />
       <hemisphereLight args={[scene.light, scene.floor, 0.8]} />
@@ -69,10 +63,21 @@ export function SeatMap({ seats, display, layout, scene, viewSeatIndex, onSeatCl
 
       <Stage stage={layout.stage} scene={scene} />
       <Risers seats={seats} layout={layout} scene={scene} focus={focus} />
-      <Seats seats={seats} display={display} scene={scene} focus={focus} onSeatClick={onSeatClick} />
+      <Seats
+        seats={seats}
+        display={display}
+        scene={scene}
+        focus={focus}
+        previewIndex={previewIndex}
+        onSeatClick={onSeatClick}
+      />
 
-      <OrbitControls makeDefault enableDamping maxPolarAngle={Math.PI / 2.05} minDistance={1} maxDistance={overview.radius * 5} />
-      <CameraRig overview={overview} seatGoal={seatGoal} />
+      <SeatCamera
+        frame={frame}
+        previewSeat={previewIndex === null ? null : (seats[previewIndex] ?? null)}
+        focus={focusVector}
+        lookResetToken={lookResetToken}
+      />
     </Canvas>
   );
 }
@@ -83,9 +88,12 @@ function Seats({
   display,
   scene,
   focus,
+  previewIndex,
   onSeatClick,
-}: Pick<Props, "seats" | "display" | "scene" | "onSeatClick"> & { focus: Vec3 }) {
+}: Pick<Props, "seats" | "display" | "scene" | "previewIndex" | "onSeatClick"> & { focus: Vec3 }) {
   const mesh = useRef<THREE.InstancedMesh>(null);
+  const canvas = useThree((s) => s.gl.domElement);
+  const travel = usePointerTravel(canvas);
   const [hovered, setHovered] = useState<number | null>(null);
   const count = seats.length;
   const colorBuffer = useMemo(() => new Float32Array(count * 3), [count]);
@@ -105,7 +113,7 @@ function Seats({
     m.computeBoundingSphere(); // raycasting culls against this
   }, [seats, focus]);
 
-  // Recolor whenever status or hover changes.
+  // Recolor whenever status, hover or the previewed seat changes.
   useLayoutEffect(() => {
     const m = mesh.current;
     if (!m) return;
@@ -114,25 +122,29 @@ function Seats({
       mine: new THREE.Color(scene.seatMine),
       taken: new THREE.Color(scene.seatTaken),
     };
-    const hover = new THREE.Color(scene.seatHover);
+    const highlight = new THREE.Color(scene.seatHover);
     const c = new THREE.Color();
     for (let i = 0; i < count; i++) {
       c.copy(palette[display[i] ?? "available"]);
-      if (i === hovered && display[i] !== "taken") c.lerp(hover, 0.45);
+      if (i === previewIndex) c.lerp(highlight, 0.6);
+      else if (i === hovered) c.lerp(highlight, 0.35);
       m.setColorAt(i, c);
     }
     if (m.instanceColor) m.instanceColor.needsUpdate = true;
-  }, [display, hovered, scene, count]);
+  }, [display, hovered, previewIndex, scene, count]);
 
+  // Seats are clickable whatever their status (taken seats can still be previewed).
   useEffect(() => {
-    document.body.style.cursor = hovered === null ? "" : display[hovered] === "taken" ? "not-allowed" : "pointer";
+    canvas.style.cursor = hovered === null ? "" : "pointer";
     return () => {
-      document.body.style.cursor = "";
+      canvas.style.cursor = "";
     };
-  }, [hovered, display]);
+  }, [hovered, canvas]);
 
-  const onClick = (e: ThreeEvent<MouseEvent>) => {
-    if (e.delta > 5 || e.instanceId === undefined) return; // ignore the end of a camera drag
+  // Select on release, and only if the pointer barely moved: a drag is the camera's, not a click.
+  const onPointerUp = (e: ThreeEvent<PointerEvent>) => {
+    const t = travel.current;
+    if (!t || t.distance >= CLICK_SLOP_PX || e.button !== 0 || e.instanceId === undefined) return;
     e.stopPropagation();
     onSeatClick(e.instanceId);
   };
@@ -146,7 +158,7 @@ function Seats({
         key={count}
         ref={mesh}
         args={[undefined, undefined, count]}
-        onClick={onClick}
+        onPointerUp={onPointerUp}
         onPointerMove={(e) => {
           e.stopPropagation();
           if (e.instanceId !== undefined) setHovered(e.instanceId);
@@ -167,6 +179,35 @@ function Seats({
       )}
     </>
   );
+}
+
+/** How far the pointer has travelled since it went down on the canvas (null when no press is active). */
+function usePointerTravel(canvas: HTMLCanvasElement) {
+  const travel = useRef<{ x: number; y: number; distance: number } | null>(null);
+  useEffect(() => {
+    const down = (e: PointerEvent) => {
+      travel.current = { x: e.clientX, y: e.clientY, distance: 0 };
+    };
+    const move = (e: PointerEvent) => {
+      const t = travel.current;
+      if (t) t.distance = Math.max(t.distance, Math.hypot(e.clientX - t.x, e.clientY - t.y));
+    };
+    // Window listeners run after R3F's handler on the canvas wrapper, so the release is judged first.
+    const end = () => {
+      travel.current = null;
+    };
+    canvas.addEventListener("pointerdown", down);
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", end);
+    window.addEventListener("pointercancel", end);
+    return () => {
+      canvas.removeEventListener("pointerdown", down);
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", end);
+      window.removeEventListener("pointercancel", end);
+    };
+  }, [canvas]);
+  return travel;
 }
 
 /** Stepped platforms under raked seats, merged into one static mesh per surface. */
@@ -274,77 +315,4 @@ function Stage({ stage, scene }: { stage: StageLayout; scene: SceneTheme }) {
       )}
     </group>
   );
-}
-
-type Controls = { target: THREE.Vector3; update: () => void } & THREE.EventDispatcher<{ start: object }>;
-
-/**
- * Eases the camera toward the current goal (a seat's eye view, or the overview fitted to
- * the canvas) whenever it changes; hands control back the moment the user drags.
- */
-function CameraRig({
-  overview,
-  seatGoal,
-}: {
-  overview: { target: THREE.Vector3; points: THREE.Vector3[] };
-  seatGoal: CameraGoal | null;
-}) {
-  const camera = useThree((s) => s.camera);
-  const controls = useThree((s) => s.controls) as unknown as Controls | null;
-  const aspect = useThree((s) => s.size.width / Math.max(s.size.height, 1));
-  const animating = useRef(true);
-
-  const goal = useMemo<CameraGoal>(() => {
-    if (seatGoal) return seatGoal;
-    const distance = fitDistance(overview.points, overview.target, aspect);
-    return { position: overview.target.clone().addScaledVector(OVERVIEW_DIRECTION, distance), target: overview.target };
-  }, [seatGoal, overview, aspect]);
-
-  useEffect(() => {
-    animating.current = true;
-  }, [goal]);
-
-  useEffect(() => {
-    if (!controls) return;
-    const stop = () => {
-      animating.current = false;
-    };
-    controls.addEventListener("start", stop);
-    return () => controls.removeEventListener("start", stop);
-  }, [controls]);
-
-  useFrame((_, delta) => {
-    if (!animating.current || !controls) return;
-    const t = 1 - Math.exp(-delta * 3.5);
-    camera.position.lerp(goal.position, t);
-    controls.target.lerp(goal.target, t);
-    controls.update();
-    if (camera.position.distanceTo(goal.position) < 0.01 && controls.target.distanceTo(goal.target) < 0.01) {
-      animating.current = false;
-    }
-  });
-
-  return null;
-}
-
-/** Smallest camera distance (along OVERVIEW_DIRECTION) at which every point lands inside the frame. */
-function fitDistance(points: THREE.Vector3[], target: THREE.Vector3, aspect: number): number {
-  const camera = new THREE.PerspectiveCamera(FOV, aspect, 0.1, 1000);
-  const v = new THREE.Vector3();
-  const fits = (distance: number) => {
-    camera.position.copy(target).addScaledVector(OVERVIEW_DIRECTION, distance);
-    camera.lookAt(target);
-    camera.updateMatrixWorld();
-    return points.every((p) => {
-      v.copy(p).project(camera);
-      return Math.abs(v.x) < 0.88 && Math.abs(v.y) < 0.78 && v.z < 1;
-    });
-  };
-  let [near, far] = [1, 500];
-  for (let i = 0; i < 24; i++) {
-    const mid = (near + far) / 2;
-    if (fits(mid)) far = mid;
-    else near = mid;
-  }
-  return far;
 }

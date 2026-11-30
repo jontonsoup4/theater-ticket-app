@@ -1,8 +1,9 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { TheaterLayout } from "@/lib/layout";
+import { createHttpReservationApi, createSeatActions, describeSeat } from "@/lib/seatSelection";
 import { effectiveStatus, type SeatState, type StreamMessage } from "@/lib/seatState";
 import type { SceneTheme } from "@/theme.config";
 import type { DisplayStatus } from "./SeatMap";
@@ -35,8 +36,6 @@ type Props = {
 type Connection = "connecting" | "live" | "reconnecting" | "closed";
 type Toast = { kind: "error" | "success"; text: string } | null;
 
-const seatName = (s: SeatInfo) => `${s.section} · Row ${s.row}, Seat ${s.number}`;
-
 export function SeatSelection({ performanceId, isPast, seats, layout, scene }: Props) {
   const [states, setStates] = useState<Record<string, SeatState>>({});
   const [connection, setConnection] = useState<Connection>("connecting");
@@ -44,19 +43,40 @@ export function SeatSelection({ performanceId, isPast, seats, layout, scene }: P
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
   const [confirming, setConfirming] = useState(false);
   const [toast, setToast] = useState<Toast>(null);
-  const [viewSeatId, setViewSeatId] = useState<string | null>(null);
+  const [previewSeatId, setPreviewSeatId] = useState<string | null>(null);
+  const [lookResetToken, setLookResetToken] = useState(0);
 
-  const api = `/api/performances/${performanceId}`;
-  const applySeats = (updates: SeatState[], replace = false) =>
-    setStates((prev) => {
-      const next = replace ? {} : { ...prev };
-      for (const s of updates) next[s.id] = s;
-      return next;
-    });
+  const applySeats = useCallback(
+    (updates: SeatState[], replace = false) =>
+      setStates((prev) => {
+        const next = replace ? {} : { ...prev };
+        for (const s of updates) next[s.id] = s;
+        return next;
+      }),
+    [],
+  );
+
+  // Selecting a seat only previews it; hold / release / confirm are the only calls that reserve.
+  const actions = useMemo(
+    () =>
+      createSeatActions(createHttpReservationApi(performanceId), {
+        showPreview: setPreviewSeatId,
+        applySeats,
+        setPending: (seatId, isPending) =>
+          setPending((prev) => {
+            const next = new Set(prev);
+            if (isPending) next.add(seatId);
+            else next.delete(seatId);
+            return next;
+          }),
+        notify: (kind, text) => setToast({ kind, text }),
+      }),
+    [performanceId, applySeats],
+  );
 
   // Live seat updates. EventSource reconnects by itself; every (re)connect starts with a fresh snapshot.
   useEffect(() => {
-    const source = new EventSource(`${api}/stream`);
+    const source = new EventSource(`/api/performances/${performanceId}/stream`);
     source.addEventListener("snapshot", (e) => {
       applySeats((JSON.parse(e.data) as StreamMessage).seats, true);
       setConnection("live");
@@ -64,7 +84,7 @@ export function SeatSelection({ performanceId, isPast, seats, layout, scene }: P
     source.addEventListener("changes", (e) => applySeats((JSON.parse(e.data) as StreamMessage).seats));
     source.onerror = () => setConnection(source.readyState === EventSource.CLOSED ? "closed" : "reconnecting");
     return () => source.close();
-  }, [api]);
+  }, [performanceId, applySeats]);
 
   // One clock drives hold countdowns and frees lapsed holds locally (the server sends no expiry events).
   useEffect(() => {
@@ -85,74 +105,26 @@ export function SeatSelection({ performanceId, isPast, seats, layout, scene }: P
   const myTickets = seats.filter((s) => states[s.id]?.mine && states[s.id]?.status === "booked");
   const holdTotal = myHolds.reduce((sum, s) => sum + s.price, 0);
 
-  async function request(seatId: string | null, url: string, init: RequestInit) {
-    if (seatId) setPending((p) => new Set(p).add(seatId));
-    try {
-      const res = await fetch(url, init);
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) setToast({ kind: "error", text: data.error ?? "Something went wrong. Please try again." });
-      return res.ok ? data : null;
-    } catch {
-      setToast({ kind: "error", text: "Network error. Please try again." });
-      return null;
-    } finally {
-      if (seatId)
-        setPending((p) => {
-          const next = new Set(p);
-          next.delete(seatId);
-          return next;
-        });
-    }
-  }
-
-  async function hold(seat: SeatInfo) {
-    const data = await request(seat.id, `${api}/holds`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ seatId: seat.id }),
-    });
-    if (data) applySeats([data as SeatState]);
-  }
-
-  async function release(seat: SeatInfo) {
-    const data = await request(seat.id, `${api}/holds/${seat.id}`, { method: "DELETE" });
-    if (data) applySeats([{ id: seat.id, status: "available", mine: false, expiresAt: null }]);
-    if (data && viewSeatId === seat.id) setViewSeatId(null);
-  }
+  const previewIndex = previewSeatId === null ? null : (indexById.get(previewSeatId) ?? null);
+  const previewSeat = previewIndex === null ? null : seats[previewIndex];
 
   async function confirm() {
     setConfirming(true);
-    const data = (await request(null, `${api}/confirm`, { method: "POST" })) as { seats: SeatState[] } | null;
+    await actions.confirm();
     setConfirming(false);
-    if (!data) return;
-    applySeats(data.seats);
-    setToast({ kind: "success", text: `You're booked! ${data.seats.length} ticket${data.seats.length === 1 ? "" : "s"} confirmed.` });
   }
-
-  function onSeatClick(index: number) {
-    const seat = seats[index];
-    if (isPast) return setToast({ kind: "error", text: "This performance has already started." });
-    if (pending.has(seat.id)) return;
-    const status = display[index];
-    if (status === "available") return void hold(seat);
-    if (status === "taken") return setToast({ kind: "error", text: "That seat is taken. Try another." });
-    if (states[seat.id]?.status === "held") return void release(seat);
-    setViewSeatId(seat.id); // clicking a seat you've already booked shows its view
-  }
-
-  const viewIndex = viewSeatId === null ? null : (indexById.get(viewSeatId) ?? null);
-  const viewSeat = viewIndex === null ? null : seats[viewIndex];
 
   return (
     <div className="seat-layout">
-      <div className="seat-map">
+      <div className="seat-map" data-mode={previewSeat ? "look" : "overview"}>
         <SeatMap
           seats={seats}
           display={display}
           layout={layout}
           scene={scene}
-          viewSeatIndex={viewIndex}
-          onSeatClick={onSeatClick}
+          previewIndex={previewIndex}
+          lookResetToken={lookResetToken}
+          onSeatClick={(index) => actions.selectSeat(seats[index].id)}
         />
         <div className="map-overlay">
           <div className="legend">
@@ -166,17 +138,23 @@ export function SeatSelection({ performanceId, isPast, seats, layout, scene }: P
               <i className="swatch" style={{ background: scene.seatTaken }} /> Taken
             </span>
           </div>
-          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            {viewSeat && (
-              <button className="btn btn-small" onClick={() => setViewSeatId(null)}>
-                ← Overview
-              </button>
+          <div className="map-controls">
+            {previewSeat && (
+              <>
+                <button className="btn btn-small" onClick={() => setLookResetToken((n) => n + 1)}>
+                  Look at stage
+                </button>
+                <button className="btn btn-small" onClick={() => setPreviewSeatId(null)}>
+                  ← Back to overview
+                </button>
+              </>
             )}
             <span className="live" data-state={connection}>
               {connection === "live" ? "Live" : connection === "closed" ? "Offline" : "Connecting…"}
             </span>
           </div>
         </div>
+        {previewSeat && <p className="look-hint">Drag to look around.</p>}
       </div>
 
       <aside className="sidebar">
@@ -186,19 +164,30 @@ export function SeatSelection({ performanceId, isPast, seats, layout, scene }: P
           </div>
         )}
 
-        {viewSeat && (
+        {previewSeat ? (
+          <SeatPreview
+            seat={previewSeat}
+            state={states[previewSeat.id]}
+            now={now}
+            isPast={isPast}
+            pending={pending.has(previewSeat.id)}
+            onHold={() => actions.hold(previewSeat.id)}
+            onRelease={() => actions.release(previewSeat.id)}
+          />
+        ) : (
           <section className="panel">
-            <p className="eyebrow" style={{ margin: 0 }}>Viewing from</p>
-            <strong>{seatName(viewSeat)}</strong>
+            <p className="empty">
+              {isPast
+                ? "This performance has already started."
+                : "Click any seat to preview the view from it, then hold it for 2 minutes."}
+            </p>
           </section>
         )}
 
         <section className="panel">
           <h3>Your holds</h3>
           {myHolds.length === 0 ? (
-            <p className="empty">
-              {isPast ? "This performance has already started." : "Click an available seat to hold it for 2 minutes."}
-            </p>
+            <p className="empty">No seats on hold.</p>
           ) : (
             <ul className="seat-list">
               {myHolds.map((s) => (
@@ -212,10 +201,10 @@ export function SeatSelection({ performanceId, isPast, seats, layout, scene }: P
                     </div>
                   </div>
                   <div className="seat-actions">
-                    <button className="btn btn-small" onClick={() => setViewSeatId(s.id)} title="View from seat">
-                      View
+                    <button className="btn btn-small" onClick={() => actions.selectSeat(s.id)}>
+                      Preview
                     </button>
-                    <button className="btn btn-small" onClick={() => release(s)} disabled={pending.has(s.id)}>
+                    <button className="btn btn-small" onClick={() => actions.release(s.id)} disabled={pending.has(s.id)}>
                       Release
                     </button>
                   </div>
@@ -250,8 +239,8 @@ export function SeatSelection({ performanceId, isPast, seats, layout, scene }: P
                       {s.section} · ${s.price}
                     </div>
                   </div>
-                  <button className="btn btn-small" onClick={() => setViewSeatId(s.id)}>
-                    View
+                  <button className="btn btn-small" onClick={() => actions.selectSeat(s.id)}>
+                    Preview
                   </button>
                 </li>
               ))}
@@ -260,6 +249,74 @@ export function SeatSelection({ performanceId, isPast, seats, layout, scene }: P
         )}
       </aside>
     </div>
+  );
+}
+
+type SeatPreviewProps = {
+  seat: SeatInfo;
+  state: SeatState | undefined;
+  now: number;
+  isPast: boolean;
+  pending: boolean;
+  onHold: () => void;
+  onRelease: () => void;
+};
+
+/** Details and live availability for the previewed seat, with the one action it allows. */
+function SeatPreview({ seat, state, now, isPast, pending, onHold, onRelease }: SeatPreviewProps) {
+  const { availability, label, action } = describeSeat(state, now);
+
+  let button;
+  if (action === "release") {
+    button = (
+      <button className="btn" onClick={onRelease} disabled={pending}>
+        Release hold
+      </button>
+    );
+  } else if (availability === "booked-by-you") {
+    button = (
+      <button className="btn" disabled>
+        Booked
+      </button>
+    );
+  } else {
+    button = (
+      <button className="btn btn-primary" onClick={onHold} disabled={action !== "hold" || isPast || pending}>
+        {pending ? "Holding…" : "Hold this seat"}
+      </button>
+    );
+  }
+
+  return (
+    <section className="panel preview-panel">
+      <p className="eyebrow">Seat preview</p>
+      <h3>{seat.section}</h3>
+      <dl className="seat-facts">
+        <div>
+          <dt>Row</dt>
+          <dd>{seat.row}</dd>
+        </div>
+        <div>
+          <dt>Seat</dt>
+          <dd>{seat.number}</dd>
+        </div>
+        <div>
+          <dt>Price</dt>
+          <dd>${seat.price}</dd>
+        </div>
+      </dl>
+      <p className="availability" data-state={availability} aria-live="polite">
+        {label}
+        {availability === "held-by-you" && (
+          <>
+            {" · "}
+            <Countdown expiresAt={state?.expiresAt ?? null} now={now} />
+          </>
+        )}
+      </p>
+      {button}
+      {isPast && action === "hold" && <p className="empty">This performance has already started.</p>}
+    </section>
   );
 }
 
