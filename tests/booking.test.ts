@@ -9,10 +9,10 @@ for (const suffix of ["", "-journal", "-wal", "-shm"]) rmSync(`prisma/test.db${s
 execSync("npx prisma db push --skip-generate", { stdio: "ignore", env: process.env });
 
 const { prisma } = await import("../lib/db.ts");
-const { holdSeat, BookingError } = await import("../lib/booking.ts");
+const { holdSeat, holdSeats, BookingError } = await import("../lib/booking.ts");
 
-let performanceId = "";
-let seatId = "";
+let eventId = "";
+let seatIds: string[] = [];
 
 before(async () => {
   const theater = await prisma.theater.create({
@@ -20,23 +20,32 @@ before(async () => {
       slug: "test-room",
       name: "Test Room",
       layout: "{}",
-      seats: { create: { section: "Floor", row: "A", number: 1, x: 0, y: 0, z: 4, priceTier: "STANDARD" } },
+      seats: {
+        create: [1, 2, 3].map((number) => ({ section: "Floor", row: "A", number, x: number, y: 0, z: 4, priceTier: "STANDARD" })),
+      },
     },
-    include: { seats: true },
+    include: { seats: { orderBy: { number: "asc" } } },
   });
-  seatId = theater.seats[0].id;
+  seatIds = theater.seats.map((s) => s.id);
   const event = await prisma.event.create({
     data: { slug: "test-show", title: "Test Show", type: "play", description: "", posterColor: "#000", theaterId: theater.id },
   });
-  const performance = await prisma.performance.create({
-    data: { eventId: event.id, startsAt: new Date(Date.now() + 86_400_000) },
-  });
-  performanceId = performance.id;
+  eventId = event.id;
 });
+
+/** Each test gets its own performance, so tests can't see each other's reservations. */
+async function newPerformance(): Promise<string> {
+  const performance = await prisma.performance.create({
+    data: { eventId, startsAt: new Date(Date.now() + 86_400_000) },
+  });
+  return performance.id;
+}
 
 after(() => prisma.$disconnect());
 
 test("two concurrent holds on the same seat: exactly one succeeds", async () => {
+  const performanceId = await newPerformance();
+  const [seatId] = seatIds;
   const results = await Promise.allSettled([
     holdSeat(performanceId, seatId, "session-alice"),
     holdSeat(performanceId, seatId, "session-bob"),
@@ -52,4 +61,31 @@ test("two concurrent holds on the same seat: exactly one succeeds", async () => 
   assert.equal(reason.status, 409);
 
   assert.equal(await prisma.reservation.count({ where: { performanceId, seatId } }), 1);
+});
+
+test("a multi-seat hold with one taken seat fails without holding any of the others", async () => {
+  const performanceId = await newPerformance();
+  const [first, middle, last] = seatIds;
+  await holdSeat(performanceId, middle, "session-bob");
+
+  await assert.rejects(holdSeats(performanceId, [first, middle, last], "session-alice"), (error: unknown) => {
+    assert.ok(error instanceof BookingError, `expected BookingError, got: ${error}`);
+    assert.equal(error.status, 409);
+    assert.deepEqual(error.details.takenSeatIds, [middle]);
+    return true;
+  });
+
+  // Nothing of Alice's was written; Bob's hold is untouched.
+  assert.equal(await prisma.reservation.count({ where: { performanceId, sessionId: "session-alice" } }), 0);
+  const remaining = await prisma.reservation.findMany({ where: { performanceId } });
+  assert.deepEqual(
+    remaining.map((r) => [r.seatId, r.sessionId]),
+    [[middle, "session-bob"]],
+  );
+
+  // Once the conflict is gone, the same request holds all three seats together.
+  await prisma.reservation.deleteMany({ where: { performanceId } });
+  const held = await holdSeats(performanceId, [first, middle, last], "session-alice");
+  assert.deepEqual(held.map((s) => s.id).sort(), [first, middle, last].sort());
+  assert.ok(held.every((s) => s.status === "held" && s.mine));
 });

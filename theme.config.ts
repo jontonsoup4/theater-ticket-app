@@ -40,6 +40,7 @@ export const theme = {
     riser: "#3b2c52",
     balcony: "#4d3a6b",
     seatAvailable: "#3fb8a5",
+    seatSelected: "#ff6f59",
     seatMine: "#f2b84b",
     seatTaken: "#4a4159",
     seatHover: "#ffffff",

@@ -1,8 +1,7 @@
 "use client";
 
-import { Html } from "@react-three/drei";
-import { Canvas, useThree, type ThreeEvent } from "@react-three/fiber";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Canvas, events, useFrame, useThree, type ThreeEvent } from "@react-three/fiber";
+import { useEffect, useLayoutEffect, useMemo, useRef, type RefObject } from "react";
 import * as THREE from "three";
 import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { stageFocus, type StageLayout, type TheaterLayout } from "@/lib/layout";
@@ -10,7 +9,7 @@ import type { SceneTheme } from "@/theme.config";
 import { FOV, SeatCamera, useHouseFrame } from "./SeatCamera";
 import type { SeatInfo } from "./SeatSelection";
 
-export type DisplayStatus = "available" | "mine" | "taken";
+export type DisplayStatus = "available" | "selected" | "mine" | "taken";
 
 type Props = {
   seats: SeatInfo[];
@@ -30,6 +29,21 @@ const CLICK_SLOP_PX = 5;
 
 type Vec3 = [number, number, number];
 
+/**
+ * R3F's default pointer mapping uses event.offsetX/Y, which is relative to whatever element
+ * the event landed on. An element inside R3F's event container (anything drei's <Html>
+ * portals there, for example) would then produce rays from the wrong spot: the old hover
+ * tooltip did exactly that. Measure from the canvas itself instead.
+ */
+const canvasRelativeEvents: typeof events = (store) => ({
+  ...events(store),
+  compute(event, state) {
+    const rect = state.gl.domElement.getBoundingClientRect();
+    state.pointer.set(((event.clientX - rect.left) / rect.width) * 2 - 1, -((event.clientY - rect.top) / rect.height) * 2 + 1);
+    state.raycaster.setFromCamera(state.pointer, state.camera);
+  },
+});
+
 /** Rotation that turns a seat at (x, z) to face the stage focus. */
 const facing = (x: number, z: number, focus: Vec3) => Math.atan2(focus[0] - x, focus[2] - z);
 
@@ -37,11 +51,17 @@ export function SeatMap({ seats, display, layout, scene, previewIndex, lookReset
   const focus = useMemo(() => stageFocus(layout), [layout]);
   const focusVector = useMemo(() => new THREE.Vector3(...focus), [focus]);
   const frame = useHouseFrame(seats, layout.stage);
+  // Plain DOM tooltip beside the canvas (not inside drei's <Html>), positioned by the seat
+  // mesh every frame. pointer-events: none (in CSS) so it can never take the pointer
+  // away from the canvas; that is what made hover flicker near seat edges.
+  const tooltipRef = useRef<HTMLDivElement>(null);
 
   return (
+    <>
     <Canvas
       camera={{ fov: FOV, near: 0.1, far: 500 }}
       dpr={[1, 2]}
+      events={canvasRelativeEvents}
       onCreated={({ gl }) => {
         // Focusable, so arrow keys can look around without capturing keys elsewhere on the page.
         gl.domElement.tabIndex = 0;
@@ -70,6 +90,7 @@ export function SeatMap({ seats, display, layout, scene, previewIndex, lookReset
         focus={focus}
         previewIndex={previewIndex}
         onSeatClick={onSeatClick}
+        tooltipRef={tooltipRef}
       />
 
       <SeatCamera
@@ -79,6 +100,8 @@ export function SeatMap({ seats, display, layout, scene, previewIndex, lookReset
         lookResetToken={lookResetToken}
       />
     </Canvas>
+    <div ref={tooltipRef} className="seat-tooltip" aria-hidden="true" style={{ visibility: "hidden" }} />
+    </>
   );
 }
 
@@ -90,13 +113,90 @@ function Seats({
   focus,
   previewIndex,
   onSeatClick,
-}: Pick<Props, "seats" | "display" | "scene" | "previewIndex" | "onSeatClick"> & { focus: Vec3 }) {
+  tooltipRef,
+}: Pick<Props, "seats" | "display" | "scene" | "previewIndex" | "onSeatClick"> & {
+  focus: Vec3;
+  tooltipRef: RefObject<HTMLDivElement | null>;
+}) {
   const mesh = useRef<THREE.InstancedMesh>(null);
   const canvas = useThree((s) => s.gl.domElement);
   const travel = usePointerTravel(canvas);
-  const [hovered, setHovered] = useState<number | null>(null);
   const count = seats.length;
   const colorBuffer = useMemo(() => new Float32Array(count * 3), [count]);
+
+  // Hover lives in a ref, not React state: changing it repaints two instances and the
+  // tooltip directly, without re-rendering the scene.
+  const hovered = useRef<number | null>(null);
+  const tooltipAnchor = useRef(new THREE.Vector3());
+
+  // Latest props for the imperative paint/tooltip helpers below.
+  const latest = useRef({ seats, display, previewIndex, scene });
+  latest.current = { seats, display, previewIndex, scene };
+
+  const palette = useMemo(
+    () => ({
+      available: new THREE.Color(scene.seatAvailable),
+      selected: new THREE.Color(scene.seatSelected),
+      mine: new THREE.Color(scene.seatMine),
+      taken: new THREE.Color(scene.seatTaken),
+      highlight: new THREE.Color(scene.seatHover),
+    }),
+    [scene],
+  );
+
+  /** Write one instance's color: its status, lightened if previewed or hovered. */
+  const paint = (i: number | null, color = new THREE.Color()) => {
+    const m = mesh.current;
+    if (i === null || !m) return;
+    const { display, previewIndex } = latest.current;
+    color.copy(palette[display[i] ?? "available"]);
+    if (i === previewIndex) color.lerp(palette.highlight, 0.6);
+    else if (i === hovered.current) color.lerp(palette.highlight, 0.35);
+    m.setColorAt(i, color);
+    if (m.instanceColor) m.instanceColor.needsUpdate = true;
+  };
+
+  const updateTooltip = () => {
+    const el = tooltipRef.current;
+    if (!el) return;
+    const i = hovered.current;
+    if (i === null) {
+      el.style.visibility = "hidden";
+      return;
+    }
+    const { seats, display } = latest.current;
+    const seat = seats[i];
+    const status = { available: "", selected: " · Selected", mine: " · Yours", taken: " · Taken" }[display[i] ?? "available"];
+    tooltipAnchor.current.set(seat.x, seat.y + SEAT.height + 0.2, seat.z);
+    el.textContent = `${seat.section} · Row ${seat.row} · Seat ${seat.number} · $${seat.price}${status}`;
+  };
+
+  // Keep the tooltip pinned above the hovered seat as the camera moves.
+  const projected = useMemo(() => new THREE.Vector3(), []);
+  useFrame(({ camera, size }) => {
+    const el = tooltipRef.current;
+    if (!el || hovered.current === null) return;
+    projected.copy(tooltipAnchor.current).project(camera);
+    if (projected.z > 1) {
+      el.style.visibility = "hidden"; // behind the camera
+      return;
+    }
+    const x = ((projected.x + 1) / 2) * size.width;
+    const y = ((1 - projected.y) / 2) * size.height;
+    el.style.transform = `translate(${x}px, ${y}px) translate(-50%, -100%)`;
+    el.style.visibility = "visible";
+  });
+
+  const setHovered = (next: number | null) => {
+    const previous = hovered.current;
+    if (previous === next) return;
+    hovered.current = next;
+    const scratch = new THREE.Color();
+    paint(previous, scratch);
+    paint(next, scratch);
+    updateTooltip();
+    canvas.style.cursor = next === null ? "" : "pointer";
+  };
 
   // Place each instance once.
   useLayoutEffect(() => {
@@ -113,33 +213,21 @@ function Seats({
     m.computeBoundingSphere(); // raycasting culls against this
   }, [seats, focus]);
 
-  // Recolor whenever status, hover or the previewed seat changes.
+  // Full repaint when statuses, the previewed seat or the theme change (hover is kept).
   useLayoutEffect(() => {
-    const m = mesh.current;
-    if (!m) return;
-    const palette = {
-      available: new THREE.Color(scene.seatAvailable),
-      mine: new THREE.Color(scene.seatMine),
-      taken: new THREE.Color(scene.seatTaken),
-    };
-    const highlight = new THREE.Color(scene.seatHover);
-    const c = new THREE.Color();
-    for (let i = 0; i < count; i++) {
-      c.copy(palette[display[i] ?? "available"]);
-      if (i === previewIndex) c.lerp(highlight, 0.6);
-      else if (i === hovered) c.lerp(highlight, 0.35);
-      m.setColorAt(i, c);
-    }
-    if (m.instanceColor) m.instanceColor.needsUpdate = true;
-  }, [display, hovered, previewIndex, scene, count]);
+    const scratch = new THREE.Color();
+    for (let i = 0; i < count; i++) paint(i, scratch);
+    updateTooltip();
+    // paint/updateTooltip read `latest`, which this render just refreshed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [display, previewIndex, palette, count]);
 
-  // Seats are clickable whatever their status (taken seats can still be previewed).
-  useEffect(() => {
-    canvas.style.cursor = hovered === null ? "" : "pointer";
-    return () => {
+  useEffect(
+    () => () => {
       canvas.style.cursor = "";
-    };
-  }, [hovered, canvas]);
+    },
+    [canvas],
+  );
 
   // Select on release, and only if the pointer barely moved: a drag is the camera's, not a click.
   const onPointerUp = (e: ThreeEvent<PointerEvent>) => {
@@ -149,9 +237,6 @@ function Seats({
     onSeatClick(e.instanceId);
   };
 
-  const hoveredSeat = hovered === null ? null : seats[hovered];
-  const statusLabel = hovered === null ? "" : { available: "", mine: " · Yours", taken: " · Taken" }[display[hovered]];
-
   return (
     <>
       <instancedMesh
@@ -160,23 +245,18 @@ function Seats({
         args={[undefined, undefined, count]}
         onPointerUp={onPointerUp}
         onPointerMove={(e) => {
-          e.stopPropagation();
+          e.stopPropagation(); // only the nearest seat under the cursor is hovered
           if (e.instanceId !== undefined) setHovered(e.instanceId);
         }}
-        onPointerOut={() => setHovered(null)}
+        onPointerOut={(e) => {
+          // Only clear if the instance being left is still the hovered one.
+          if (e.instanceId === hovered.current) setHovered(null);
+        }}
       >
         <boxGeometry args={[SEAT.width, SEAT.height, SEAT.depth]} />
         <meshStandardMaterial roughness={0.55} />
         <instancedBufferAttribute attach="instanceColor" args={[colorBuffer, 3]} />
       </instancedMesh>
-      {hoveredSeat && (
-        <Html position={[hoveredSeat.x, hoveredSeat.y + SEAT.height + 0.35, hoveredSeat.z]} center zIndexRange={[5, 0]}>
-          <div className="seat-tooltip">
-            {hoveredSeat.section} · Row {hoveredSeat.row} · Seat {hoveredSeat.number} · ${hoveredSeat.price}
-            {statusLabel}
-          </div>
-        </Html>
-      )}
     </>
   );
 }

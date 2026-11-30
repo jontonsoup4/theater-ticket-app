@@ -480,6 +480,12 @@ h1 {
 }
 
 .seat-tooltip {
+  /* Positioned over the canvas by SeatMap each frame. It must never receive pointer
+     events, or it steals hover from the seat underneath it. */
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 5;
   pointer-events: none;
   white-space: nowrap;
   background: var(--color-background);
@@ -489,7 +495,6 @@ h1 {
   border-radius: 8px;
   font-size: 0.8rem;
   font-family: var(--font-body);
-  transform: translateY(-100%);
 }
 
 .sidebar {
@@ -684,4 +689,39 @@ h1 {
 .availability[data-state="held-by-other"],
 .availability[data-state="sold"] {
   color: var(--color-muted);
+}
+
+/* ---------- Multi-seat selection ---------- */
+
+.sidebar h3 .count {
+  font-family: var(--font-body);
+  font-size: 0.85rem;
+  font-weight: 500;
+}
+
+.seat-list li[data-unavailable="true"] .seat-name {
+  color: var(--color-muted);
+  text-decoration: line-through;
+}
+
+.seat-list .unavailable {
+  color: var(--color-danger);
+}
+
+.toast[data-kind="info"] {
+  border-color: var(--color-accent);
+  background: color-mix(in srgb, var(--color-accent) 12%, transparent);
+}
+
+/* Let a row's buttons drop under the seat name rather than squeezing their labels. */
+.seat-list li {
+  flex-wrap: wrap;
+}
+
+.seat-list .btn {
+  white-space: nowrap;
+}
+
+.seat-actions {
+  margin-left: auto;
 }

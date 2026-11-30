@@ -14,7 +14,7 @@ npm run db:setup          # create the SQLite schema, then seed theaters, shows,
 npm run dev               # http://localhost:3000
 ```
 
-- `npm test`: concurrency test (two simultaneous holds on one seat: exactly one wins). It uses its own `prisma/test.db`.
+- `npm test`: booking tests (two simultaneous holds on one seat: exactly one wins; a multi-seat hold with one taken seat holds nothing) against their own `prisma/test.db`, plus selection tests proving that selecting and previewing never call the booking API.
 - `npm run db:seed`: reset the demo data (wipes all reservations). Each performance is pre-filled to a random 10–75% with demo bookings: parties of 1–6 seated side by side, clustered toward the middle of rows. They belong to a `seed-demo` session, so they show as taken for everyone.
 - `npm run build && npm start`: production build.
 
@@ -32,11 +32,13 @@ Open the same performance in two browser windows (one private, so it gets a diff
 | Branding | `theme.config.ts`: CSS variables + 3D scene colors |
 | Anonymous session | `proxy.ts` (Next 16's renamed middleware) sets the `hsh_session` cookie |
 
-**Why seats can't be double-booked:** a hold is an `INSERT` into `Reservation` inside a transaction that first deletes lapsed holds for that performance. Two concurrent inserts for the same seat both reach the database, and the unique index lets exactly one commit; the loser gets Prisma `P2002`, which becomes HTTP 409. No read-then-write check is involved, so there's no race window.
+**Why seats can't be double-booked:** a hold `INSERT`s one `Reservation` row per seat, all in one transaction that first deletes lapsed holds for that performance. The unique index on (performanceId, seatId) lets only one insert per seat commit, and a conflict on any seat rolls back the whole request, so a multi-seat hold is all-or-nothing. Inside that transaction (which already owns SQLite's write lock) the module also looks up which seats conflict, purely so the 409 can say *which* seats were taken.
+
+**Selecting vs. holding:** clicking seats only builds a local selection (up to 8) and "Preview view" only moves the camera. Nothing is reserved until "Hold selected seats".
 
 **API**
 
-- `POST /api/performances/:id/holds` `{ seatId }` → 200 seat state, or 409 if the seat is taken
+- `POST /api/performances/:id/holds` `{ seatIds: string[] }` (max 8) → 200 `{ seats }`, or 409 `{ error, takenSeatIds }` with nothing held
 - `DELETE /api/performances/:id/holds/:seatId` → release your own hold
 - `POST /api/performances/:id/confirm` → book all of your live holds for that performance
 - `GET /api/performances/:id/stream` → SSE: `snapshot` on connect, then `changes`; heartbeat comment every 15 s

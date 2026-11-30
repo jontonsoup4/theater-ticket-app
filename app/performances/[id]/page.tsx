@@ -53,7 +53,7 @@ export default async function PerformancePage({ params }: Props) {
           </Link>
           <h1 style={{ marginTop: 6 }}>{formatFull(performance.startsAt)}</h1>
           <p className="muted" style={{ margin: "4px 0 0" }}>
-            {theater.name} · {seats.length} seats · Click a seat to preview its view
+            {theater.name} · {seats.length} seats · Click seats to select them, then hold them together
           </p>
         </div>
       </div>

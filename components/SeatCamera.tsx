@@ -179,7 +179,8 @@ function LookAroundCamera({
     };
     const onMove = (e: PointerEvent) => {
       if (!drag || e.pointerId !== drag.id) return;
-      turn(look.current, (e.clientX - drag.x) * DRAG_SPEED, (e.clientY - drag.y) * DRAG_SPEED);
+      // The view follows the cursor: drag right turns right, drag up looks up.
+      turn(look.current, -(e.clientX - drag.x) * DRAG_SPEED, -(e.clientY - drag.y) * DRAG_SPEED);
       drag.x = e.clientX;
       drag.y = e.clientY;
     };

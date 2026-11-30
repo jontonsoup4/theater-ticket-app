@@ -8,7 +8,7 @@ export async function bookingResponse(action: (sessionId: string) => Promise<unk
   try {
     return Response.json((await action(sessionId)) ?? { ok: true });
   } catch (e) {
-    if (e instanceof BookingError) return Response.json({ error: e.message }, { status: e.status });
+    if (e instanceof BookingError) return Response.json({ ...e.details, error: e.message }, { status: e.status });
     throw e;
   }
 }

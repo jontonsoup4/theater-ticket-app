@@ -1,10 +1,12 @@
 // All seat-booking rules live here. Route handlers only translate HTTP to
 // these calls and BookingError to status codes.
 //
-// Double-booking is prevented by the database, not by checks in this file:
-// Reservation has UNIQUE(performanceId, seatId), so of two concurrent inserts
-// for the same seat exactly one can commit. Expired holds are deleted lazily,
-// in the same transaction as the insert, so a lapsed hold never blocks a seat.
+// Double-booking is prevented by the database: Reservation has
+// UNIQUE(performanceId, seatId), so of two concurrent inserts for the same seat
+// exactly one can commit. A multi-seat hold is one transaction, so a conflict on
+// any seat rolls back all of them. (The check inside that transaction only exists
+// to report *which* seats were taken.) Expired holds are deleted lazily, in the
+// same transaction as the insert, so a lapsed hold never blocks a seat.
 
 import { Prisma } from "@prisma/client";
 import { prisma } from "./db.ts";
@@ -13,11 +15,17 @@ import { toSeatState, type SeatState } from "./seatState.ts";
 
 export const HOLD_MS = 2 * 60 * 1000;
 
+/** Most seats one hold request may cover (matches the client's selection limit). */
+export const MAX_SEATS_PER_HOLD = 8;
+
 export class BookingError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  /** Extra fields for the JSON error body, e.g. { takenSeatIds }. */
+  readonly details: Record<string, unknown>;
+  constructor(status: number, message: string, details: Record<string, unknown> = {}) {
     super(message);
     this.status = status;
+    this.details = details;
   }
 }
 
@@ -28,8 +36,8 @@ const isUniqueViolation = (e: unknown) =>
 const deleteExpiredHolds = (tx: Prisma.TransactionClient | typeof prisma, performanceId: string, now: Date) =>
   tx.reservation.deleteMany({ where: { performanceId, status: "HELD", expiresAt: { lte: now } } });
 
-async function assertSeatBookable(performanceId: string, seatId: string, now: Date) {
-  // Performances and seats never change at runtime, so this read can sit outside the transaction.
+async function assertSeatsBookable(performanceId: string, seatIds: string[], now: Date) {
+  // Performances and seats never change at runtime, so these reads can sit outside the transaction.
   const performance = await prisma.performance.findUnique({
     where: { id: performanceId },
     select: { startsAt: true, event: { select: { theaterId: true } } },
@@ -37,44 +45,96 @@ async function assertSeatBookable(performanceId: string, seatId: string, now: Da
   if (!performance) throw new BookingError(404, "Performance not found.");
   if (performance.startsAt <= now) throw new BookingError(410, "This performance has already started.");
 
-  const seat = await prisma.seat.findUnique({ where: { id: seatId }, select: { theaterId: true } });
-  if (!seat || seat.theaterId !== performance.event.theaterId) {
-    throw new BookingError(404, "That seat is not in this theater.");
-  }
+  const inTheater = await prisma.seat.count({
+    where: { id: { in: seatIds }, theaterId: performance.event.theaterId },
+  });
+  if (inTheater !== seatIds.length) throw new BookingError(404, "Some of those seats are not in this theater.");
 }
 
-/** Place a 2-minute hold. Throws BookingError(409) if anyone else holds or owns the seat. */
-export async function holdSeat(
+/** Seats among `seatIds` that someone else holds (unexpired) or has booked. */
+async function seatsTakenByOthers(
+  db: Prisma.TransactionClient | typeof prisma,
   performanceId: string,
-  seatId: string,
+  seatIds: string[],
+  sessionId: string,
+  now: Date,
+): Promise<string[]> {
+  const rows = await db.reservation.findMany({
+    where: {
+      performanceId,
+      seatId: { in: seatIds },
+      sessionId: { not: sessionId },
+      OR: [{ status: "BOOKED" }, { status: "HELD", expiresAt: { gt: now } }],
+    },
+    select: { seatId: true },
+  });
+  return rows.map((r) => r.seatId);
+}
+
+const takenError = (takenSeatIds: string[]) =>
+  new BookingError(409, "Some of those seats were just taken, so none were held.", { takenSeatIds });
+
+/**
+ * Hold several seats for 2 minutes, all-or-nothing, in ONE transaction.
+ * Throws BookingError(409, { takenSeatIds }) if any seat is held or booked by someone else;
+ * in that case nothing is held. Seats this session already holds are kept as they are.
+ */
+export async function holdSeats(
+  performanceId: string,
+  requestedSeatIds: string[],
   sessionId: string,
   now = new Date(),
-): Promise<SeatState> {
-  await assertSeatBookable(performanceId, seatId, now);
+): Promise<SeatState[]> {
+  const seatIds = [...new Set(requestedSeatIds)];
+  if (seatIds.length === 0) throw new BookingError(400, "Pick at least one seat.");
+  if (seatIds.length > MAX_SEATS_PER_HOLD) {
+    throw new BookingError(400, `You can hold up to ${MAX_SEATS_PER_HOLD} seats at once.`);
+  }
+  await assertSeatsBookable(performanceId, seatIds, now);
   const expiresAt = new Date(now.getTime() + HOLD_MS);
 
+  let created: string[];
+  let alreadyMine: ReservationRow[];
   try {
-    await prisma.$transaction([
-      deleteExpiredHolds(prisma, performanceId, now),
-      prisma.reservation.create({
-        data: { performanceId, seatId, sessionId, status: "HELD", expiresAt },
-      }),
-    ]);
+    [created, alreadyMine] = await prisma.$transaction(
+      async (tx) => {
+        // A write first, so this transaction owns SQLite's write lock before it reads.
+        await deleteExpiredHolds(tx, performanceId, now);
+        // Under that lock no other booking can commit, so this tells us exactly which seats conflict.
+        const taken = await seatsTakenByOthers(tx, performanceId, seatIds, sessionId, now);
+        if (taken.length > 0) throw takenError(taken);
+
+        const mine = await tx.reservation.findMany({ where: { performanceId, sessionId, seatId: { in: seatIds } } });
+        const toCreate = seatIds.filter((id) => !mine.some((r) => r.seatId === id));
+        // UNIQUE(performanceId, seatId) is still the final guard: any conflicting insert
+        // raises P2002 here and rolls back every seat in this request.
+        await tx.reservation.createMany({
+          data: toCreate.map((seatId) => ({ performanceId, seatId, sessionId, status: "HELD", expiresAt })),
+        });
+        return [toCreate, mine] as const;
+      },
+      // SQLite allows one writer at a time; give queued transactions room to wait.
+      { maxWait: 10_000, timeout: 10_000 },
+    );
   } catch (e) {
     if (!isUniqueViolation(e)) throw e;
-    // Seat already reserved. If it's this session's own live hold, treat the repeat click as a no-op.
-    const existing = await prisma.reservation.findUnique({
-      where: { performanceId_seatId: { performanceId, seatId } },
-    });
-    if (existing && existing.sessionId === sessionId) {
-      return toSeatState(toChange(existing), sessionId);
-    }
-    throw new BookingError(409, "Sorry, someone else just took that seat.");
+    throw takenError(await seatsTakenByOthers(prisma, performanceId, seatIds, sessionId, now));
   }
 
-  const change: SeatChange = { seatId, status: "HELD", sessionId, expiresAt: expiresAt.toISOString() };
-  publishSeatChanges(performanceId, [change]);
-  return toSeatState(change, sessionId);
+  const changes: SeatChange[] = created.map((seatId) => ({
+    seatId,
+    status: "HELD",
+    sessionId,
+    expiresAt: expiresAt.toISOString(),
+  }));
+  publishSeatChanges(performanceId, changes);
+  return [...changes, ...alreadyMine.map(toChange)].map((c) => toSeatState(c, sessionId));
+}
+
+/** Single-seat convenience wrapper around holdSeats. */
+export async function holdSeat(performanceId: string, seatId: string, sessionId: string, now = new Date()): Promise<SeatState> {
+  const [state] = await holdSeats(performanceId, [seatId], sessionId, now);
+  return state;
 }
 
 /** Drop this session's hold on a seat. Idempotent; never touches bookings or other sessions' holds. */
