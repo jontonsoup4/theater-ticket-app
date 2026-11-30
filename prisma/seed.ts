@@ -1,4 +1,5 @@
-// Seeds three theaters (from layout data), five shows, and two weeks of performances.
+// Seeds three theaters (from layout data), five shows, two weeks of performances,
+// and a random crowd of demo bookings for each performance.
 // Run with `npm run db:seed`; it wipes and recreates the dev data.
 
 import { prisma } from "../lib/db.ts";
@@ -115,6 +116,90 @@ const EVENTS: {
   },
 ];
 
+// ---------- Demo bookings ----------
+
+// No browser ever gets this session id, so these seats show as taken for everyone.
+const DEMO_SESSION = "seed-demo";
+// Party sizes to draw from; repeats make couples the most common.
+const PARTY_SIZES = [1, 2, 2, 2, 2, 3, 4, 4, 5, 6];
+// Each performance is filled to a random share of capacity in this range.
+const MIN_OCCUPANCY = 0.1;
+const MAX_OCCUPANCY = 0.75;
+
+type HouseSeat = { row: number; index: number; weight: number };
+/** Seat ids grouped into rows (in seat-number order), plus how attractive each seat is. */
+type House = { rows: string[][]; seats: HouseSeat[]; totalWeight: number };
+
+/** -1 at one end of a run of n items, 0 in the middle, 1 at the other end. */
+const fromCenter = (i: number, n: number) => (n <= 1 ? 0 : (i - (n - 1) / 2) / ((n - 1) / 2));
+
+function buildHouse(layout: TheaterLayout, dbSeats: { id: string; section: string; row: string; number: number }[]): House {
+  const idByKey = new Map(dbSeats.map((s) => [`${s.section}|${s.row}|${s.number}`, s.id]));
+  const sectionRows = new Map(layout.sections.map((s) => [s.name, s.rows]));
+
+  // generateSeats yields seats section by section, row by row, in seat-number order.
+  const rows: string[][] = [];
+  const rowMeta: { section: string; row: string; rowIndex: number }[] = [];
+  for (const seat of generateSeats(layout)) {
+    const last = rowMeta.at(-1);
+    if (!last || last.section !== seat.section || last.row !== seat.row) {
+      const rowIndex = last && last.section === seat.section ? last.rowIndex + 1 : 0;
+      rowMeta.push({ section: seat.section, row: seat.row, rowIndex });
+      rows.push([]);
+    }
+    rows[rows.length - 1].push(idByKey.get(`${seat.section}|${seat.row}|${seat.number}`)!);
+  }
+
+  // Center-of-row seats are strongly preferred; middle rows of a section mildly so.
+  const seats: HouseSeat[] = [];
+  rows.forEach((ids, row) => {
+    const { section, rowIndex } = rowMeta[row];
+    const depth = fromCenter(rowIndex, sectionRows.get(section) ?? 1);
+    ids.forEach((_, index) => {
+      const across = fromCenter(index, ids.length);
+      seats.push({ row, index, weight: Math.exp(-3 * across ** 2) * Math.exp(-(depth ** 2)) });
+    });
+  });
+  return { rows, seats, totalWeight: seats.reduce((sum, s) => sum + s.weight, 0) };
+}
+
+function weightedPick(house: House): HouseSeat {
+  let r = Math.random() * house.totalWeight;
+  for (const seat of house.seats) {
+    r -= seat.weight;
+    if (r <= 0) return seat;
+  }
+  return house.seats[house.seats.length - 1];
+}
+
+/** Seats parties side by side in a row, around a seat picked with a bias toward the middle. */
+function pickDemoBookings(house: House): string[] {
+  const target = Math.round(house.seats.length * (MIN_OCCUPANCY + Math.random() * (MAX_OCCUPANCY - MIN_OCCUPANCY)));
+  const taken = new Set<string>();
+
+  // A party that doesn't fit is skipped, so the attempt cap ends the loop once the middle is full.
+  for (let attempt = 0; taken.size < target && attempt < target * 10; attempt++) {
+    const anchor = weightedPick(house);
+    const row = house.rows[anchor.row];
+    const size = Math.min(PARTY_SIZES[Math.floor(Math.random() * PARTY_SIZES.length)], target - taken.size);
+
+    // Try every run of `size` seats that includes the anchor, the one centered on it first.
+    // Shuffling before the (stable) sort breaks ties randomly, so even-sized parties don't all lean left.
+    const half = (size - 1) / 2;
+    const offsets = Array.from({ length: size }, (_, k) => k)
+      .sort(() => Math.random() - 0.5)
+      .sort((a, b) => Math.abs(a - half) - Math.abs(b - half));
+    for (const offset of offsets) {
+      const start = anchor.index - offset;
+      const run = row.slice(Math.max(start, 0), start + size);
+      if (start < 0 || run.length < size || run.some((id) => taken.has(id))) continue;
+      run.forEach((id) => taken.add(id));
+      break;
+    }
+  }
+  return [...taken];
+}
+
 async function main() {
   // WAL lets readers (snapshots, streams) proceed while a booking transaction writes.
   await prisma.$queryRawUnsafe("PRAGMA journal_mode = WAL;");
@@ -125,13 +210,14 @@ async function main() {
   await prisma.seat.deleteMany();
   await prisma.theater.deleteMany();
 
-  const theaterIds = new Map<string, string>();
+  const theaters = new Map<string, { id: string; house: House }>();
   for (const t of THEATERS) {
     const seats = generateSeats(t.layout);
     const theater = await prisma.theater.create({
       data: { slug: t.slug, name: t.name, layout: JSON.stringify(t.layout), seats: { create: seats } },
+      include: { seats: { select: { id: true, section: true, row: true, number: true } } },
     });
-    theaterIds.set(t.slug, theater.id);
+    theaters.set(t.slug, { id: theater.id, house: buildHouse(t.layout, theater.seats) });
     console.log(`${t.name}: ${seats.length} seats`);
   }
 
@@ -150,18 +236,31 @@ async function main() {
         startTimes.push(startsAt);
       }
     }
-    await prisma.event.create({
+    const theater = theaters.get(e.theater)!;
+    const event = await prisma.event.create({
       data: {
         slug: e.slug,
         title: e.title,
         type: e.type,
         description: e.description,
         posterColor: e.posterColor,
-        theaterId: theaterIds.get(e.theater)!,
+        theaterId: theater.id,
         performances: { create: startTimes.map((startsAt) => ({ startsAt })) },
       },
+      include: { performances: { select: { id: true } } },
     });
-    console.log(`${e.title}: ${startTimes.length} performances`);
+
+    const capacity = theater.house.seats.length;
+    const booked: number[] = [];
+    for (const performance of event.performances) {
+      const seatIds = pickDemoBookings(theater.house);
+      await prisma.reservation.createMany({
+        data: seatIds.map((seatId) => ({ performanceId: performance.id, seatId, sessionId: DEMO_SESSION, status: "BOOKED" })),
+      });
+      booked.push(seatIds.length);
+    }
+    const percents = booked.map((n) => Math.round((n / capacity) * 100));
+    console.log(`${e.title}: ${startTimes.length} performances, ${Math.min(...percents)}–${Math.max(...percents)}% sold`);
   }
 }
 

@@ -15,7 +15,7 @@ npm run dev               # http://localhost:3000
 ```
 
 - `npm test`: concurrency test (two simultaneous holds on one seat: exactly one wins). It uses its own `prisma/test.db`.
-- `npm run db:seed`: reset the demo data (wipes all reservations).
+- `npm run db:seed`: reset the demo data (wipes all reservations). Each performance is pre-filled to a random 10–75% with demo bookings: parties of 1–6 seated side by side, clustered toward the middle of rows. They belong to a `seed-demo` session, so they show as taken for everyone.
 - `npm run build && npm start`: production build.
 
 Open the same performance in two browser windows (one private, so it gets a different session) to watch holds appear live.
